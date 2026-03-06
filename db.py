@@ -6,6 +6,7 @@ Armazena: watchlist, snapshots de empresas, última revisão
 import sqlite3
 import json
 import os
+import re
 from datetime import datetime
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "dashboard.db")
@@ -45,6 +46,26 @@ def init_db():
         
         CREATE INDEX IF NOT EXISTS idx_snapshots_ticker 
         ON snapshots(ticker, snapshot_date DESC);
+
+        CREATE TABLE IF NOT EXISTS news_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_name TEXT NOT NULL,
+            domain TEXT NOT NULL UNIQUE,
+            priority INTEGER DEFAULT 5,
+            username TEXT,
+            password TEXT,
+            is_active INTEGER DEFAULT 1,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS app_credentials (
+            service TEXT PRIMARY KEY,
+            username TEXT,
+            password TEXT,
+            extra_json TEXT,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
     """)
     conn.commit()
     conn.close()
@@ -135,6 +156,117 @@ def get_snapshot_history(ticker: str, limit: int = 10) -> list[dict]:
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def get_snapshots_since(ticker: str, days: int = 7, limit: int = 50) -> list[dict]:
+    """Retorna snapshots de um ticker nos últimos N dias."""
+    conn = get_conn()
+    rows = conn.execute(
+        """SELECT * FROM snapshots
+           WHERE ticker = ?
+             AND datetime(created_at) >= datetime('now', ?)
+           ORDER BY created_at DESC
+           LIMIT ?""",
+        (ticker.upper(), f"-{days} days", limit),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_latest_snapshot_for_ticker(ticker: str) -> dict | None:
+    """Alias explícito para o snapshot mais recente por ticker."""
+    return get_latest_snapshot(ticker)
+
+
+def upsert_news_source(
+    source_name: str,
+    domain: str,
+    priority: int = 5,
+    username: str = "",
+    password: str = "",
+    is_active: bool = True,
+):
+    """Cria/atualiza uma fonte de notícias prioritária."""
+    domain_clean = _normalize_domain(domain)
+    if not domain_clean:
+        raise ValueError("Invalid domain")
+    conn = get_conn()
+    conn.execute(
+        """INSERT INTO news_sources (source_name, domain, priority, username, password, is_active, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(domain) DO UPDATE SET
+             source_name=excluded.source_name,
+             priority=excluded.priority,
+             username=excluded.username,
+             password=excluded.password,
+             is_active=excluded.is_active,
+             updated_at=CURRENT_TIMESTAMP
+        """,
+        (source_name.strip(), domain_clean, int(priority), username.strip(), password, 1 if is_active else 0),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_news_sources(active_only: bool = False) -> list[dict]:
+    """Lista fontes de notícias configuradas."""
+    conn = get_conn()
+    if active_only:
+        rows = conn.execute(
+            "SELECT * FROM news_sources WHERE is_active = 1 ORDER BY priority DESC, source_name"
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM news_sources ORDER BY is_active DESC, priority DESC, source_name"
+        ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def delete_news_source(domain: str):
+    """Remove uma fonte de notícias pelo domínio."""
+    domain_clean = _normalize_domain(domain)
+    conn = get_conn()
+    conn.execute("DELETE FROM news_sources WHERE domain = ?", (domain_clean,))
+    conn.commit()
+    conn.close()
+
+
+def set_app_credential(service: str, username: str, password: str, extra: dict | None = None):
+    """Armazena credencial por serviço (ex.: capital_iq)."""
+    conn = get_conn()
+    conn.execute(
+        """INSERT INTO app_credentials (service, username, password, extra_json, updated_at)
+           VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(service) DO UPDATE SET
+             username=excluded.username,
+             password=excluded.password,
+             extra_json=excluded.extra_json,
+             updated_at=CURRENT_TIMESTAMP
+        """,
+        (service, username.strip(), password, json.dumps(extra or {})),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_app_credential(service: str) -> dict | None:
+    """Retorna credencial de um serviço."""
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT * FROM app_credentials WHERE service = ?",
+        (service,),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def _normalize_domain(domain: str) -> str:
+    d = (domain or "").strip().lower()
+    d = re.sub(r"^https?://", "", d)
+    d = d.strip("/")
+    d = re.sub(r"^www\.", "", d)
+    return d
 
 
 # Init on import
