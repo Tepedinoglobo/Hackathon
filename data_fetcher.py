@@ -99,6 +99,9 @@ def get_market_data(ticker: str) -> dict:
             # Dividend
             "dividend_yield": info.get("dividendYield"),
 
+            # Geography (for portfolio exposure)
+            "country": info.get("country", "N/A"),
+
             # Street / management proxy fields
             "analyst_target_price": info.get("targetMeanPrice"),
             "analyst_opinions_count": info.get("numberOfAnalystOpinions"),
@@ -709,42 +712,390 @@ def _parse_rss_items(xml_text: str) -> list[dict]:
     return out
 
 
-def get_sell_side_research_stub(ticker: str, company_name: str = "") -> dict:
+def get_sell_side_research(ticker: str, company_name: str = "") -> dict:
     """
-    Placeholder para integração de research sell-side e Capital IQ.
+    Real sell-side research data via:
+    1. yfinance: analyst price targets, upgrades/downgrades, recommendations summary
+    2. Finviz scraping: supplementary analyst rating, RSI, performance
+    No API key required.
     """
-    available_banks = [
-        "J.P. Morgan",
-        "Morgan Stanley",
-        "Goldman Sachs",
-        "Bank of America",
-        "UBS",
-        "Citi",
-        "BTG Pactual",
-        "Itaú BBA",
-        "Bradesco BBI",
-    ]
-    has_capiq_credentials = bool(CAPIQ_USERNAME and CAPIQ_PASSWORD and CAPIQ_CLIENT_ID)
-
-    return {
+    result = {
         "ticker": ticker.upper(),
         "company_name": company_name or ticker.upper(),
-        "status": "integration_needed",
-        "banks_possible": available_banks,
-        "capital_iq": {
-            "credentials_configured": has_capiq_credentials,
-            "next_step": (
-                "Conectar API/SDK do S&P Capital IQ Pro com credenciais de serviço e mapeamento por ticker/CIQ ID."
-            ),
-            "suggested_fields": [
-                "Consensus EPS (NTM / NTM+1)",
-                "Consensus Revenue (FY+1 / FY+2)",
-                "Target Price and Rating Distribution",
-                "Estimate Revisions (7d/30d/90d)",
-                "Transcript Highlights / Guidance Quotes",
-            ],
-        },
+        "price_targets": {},
+        "recommendations_summary": {},
+        "recent_actions": [],
+        "finviz": {},
     }
+
+    try:
+        stock = yf.Ticker(ticker)
+
+        # ── 1. Analyst price targets ──
+        try:
+            pt = stock.analyst_price_targets
+            if pt and isinstance(pt, dict):
+                result["price_targets"] = {
+                    k: round(float(v), 2)
+                    for k, v in pt.items()
+                    if v is not None and _safe_val(v) is not None
+                }
+        except Exception:
+            pass
+
+        # ── 2. Recommendations summary (buy/hold/sell counts) ──
+        try:
+            rec = stock.recommendations_summary
+            if rec is not None and not rec.empty:
+                latest = rec.iloc[0]
+                result["recommendations_summary"] = {
+                    "strong_buy": int(float(latest.get("strongBuy", 0) or 0)),
+                    "buy": int(float(latest.get("buy", 0) or 0)),
+                    "hold": int(float(latest.get("hold", 0) or 0)),
+                    "sell": int(float(latest.get("sell", 0) or 0)),
+                    "strong_sell": int(float(latest.get("strongSell", 0) or 0)),
+                }
+        except Exception:
+            pass
+
+        # ── 3. Recent upgrades / downgrades ──
+        try:
+            updown = stock.upgrades_downgrades
+            if updown is not None and not updown.empty:
+                for date_idx, row in updown.head(15).iterrows():
+                    result["recent_actions"].append({
+                        "date": str(date_idx)[:10],
+                        "firm": str(row.get("Firm", "") or ""),
+                        "from_grade": str(row.get("FromGrade", "") or ""),
+                        "to_grade": str(row.get("ToGrade", "") or ""),
+                        "action": str(row.get("Action", "") or ""),
+                    })
+        except Exception:
+            pass
+
+    except Exception:
+        pass
+
+    # ── 4. Finviz scrape (supplementary) ──
+    result["finviz"] = _scrape_finviz(ticker)
+
+    return result
+
+
+def _scrape_finviz(ticker: str) -> dict:
+    """
+    Scrape analyst data from Finviz: target price, analyst rating score,
+    RSI, relative volume, and performance stats.
+    Finviz Recom scale: 1.0 = Strong Buy ... 5.0 = Strong Sell.
+    """
+    url = f"https://finviz.com/quote.ashx?t={ticker.upper()}&p=d"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://finviz.com/",
+    }
+    try:
+        resp = requests.get(url, headers=headers, timeout=15)
+        if resp.status_code != 200:
+            return {"error": f"HTTP {resp.status_code}"}
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        # Finviz snapshot table: alternating label / value <td> cells
+        data: dict[str, str] = {}
+        for row in soup.select("tr"):
+            cells = row.find_all("td")
+            for i in range(0, len(cells) - 1, 2):
+                lbl = cells[i].get_text(strip=True)
+                val = cells[i + 1].get_text(strip=True)
+                if lbl:
+                    data[lbl] = val
+
+        # Scrape recent analyst news headlines from Finviz
+        news_items = []
+        for a in soup.select("a.tab-link-news")[:8]:
+            news_items.append(a.get_text(strip=True))
+
+        return {
+            "target_price": data.get("Target Price"),
+            "recommendation_score": data.get("Recom"),  # 1=StrongBuy ... 5=StrongSell
+            "rsi_14": data.get("RSI (14)"),
+            "short_float": data.get("Short Float"),
+            "inst_own": data.get("Inst Own"),
+            "insider_own": data.get("Insider Own"),
+            "earnings_date": data.get("Earnings"),
+            "avg_volume": data.get("Avg Volume"),
+            "rel_volume": data.get("Rel Volume"),
+            "perf_week": data.get("Perf Week"),
+            "perf_month": data.get("Perf Month"),
+            "perf_ytd": data.get("Perf YTD"),
+            "analyst_headlines": news_items,
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+
+# ─────────────────────────────────────────────
+# 3. STOCKANALYSIS.COM — Estimates & Revisions
+# ─────────────────────────────────────────────
+
+def scrape_stockanalysis_estimates(ticker: str) -> dict:
+    """
+    Scrapes consensus EPS and Revenue estimates from StockAnalysis.com.
+    Returns forward estimates for current and next fiscal year/quarter.
+    No API key required.
+    """
+    result = {
+        "ticker": ticker.upper(),
+        "annual_estimates": [],   # list of {year, eps_est, rev_est}
+        "quarterly_estimates": [], # list of {quarter, eps_est, rev_est}
+        "source": "StockAnalysis.com",
+        "error": None,
+    }
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.5",
+        "Referer": "https://stockanalysis.com/",
+    }
+
+    try:
+        url = f"https://stockanalysis.com/stocks/{ticker.lower()}/forecast/"
+        resp = requests.get(url, headers=headers, timeout=15)
+        if resp.status_code != 200:
+            result["error"] = f"HTTP {resp.status_code}"
+            return result
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        # Find tables with annual and quarterly estimates
+        tables = soup.find_all("table")
+        for table in tables:
+            headers_row = table.find("tr")
+            if not headers_row:
+                continue
+            col_headers = [th.get_text(strip=True) for th in headers_row.find_all(["th", "td"])]
+            if not col_headers:
+                continue
+
+            # Identify if this is annual or quarterly table
+            is_quarterly = any("Q" in h and len(h) <= 8 for h in col_headers[1:])
+            is_annual = any(h.isdigit() and len(h) == 4 for h in col_headers[1:])
+
+            rows = table.find_all("tr")[1:]  # skip header
+            for row in rows:
+                cells = [td.get_text(strip=True) for td in row.find_all(["td", "th"])]
+                if len(cells) < 2:
+                    continue
+                label = cells[0].lower()
+
+                if "eps" in label or "earnings per share" in label:
+                    for i, header in enumerate(col_headers[1:], 1):
+                        if i < len(cells) and cells[i] not in ("-", ""):
+                            entry = {"period": header, "eps_est": cells[i]}
+                            if is_quarterly:
+                                # Find or create matching quarterly entry
+                                match = next((e for e in result["quarterly_estimates"] if e.get("period") == header), None)
+                                if match:
+                                    match["eps_est"] = cells[i]
+                                else:
+                                    result["quarterly_estimates"].append(entry)
+                            elif is_annual:
+                                match = next((e for e in result["annual_estimates"] if e.get("period") == header), None)
+                                if match:
+                                    match["eps_est"] = cells[i]
+                                else:
+                                    result["annual_estimates"].append(entry)
+
+                elif "revenue" in label:
+                    for i, header in enumerate(col_headers[1:], 1):
+                        if i < len(cells) and cells[i] not in ("-", ""):
+                            if is_quarterly:
+                                match = next((e for e in result["quarterly_estimates"] if e.get("period") == header), None)
+                                if match:
+                                    match["rev_est"] = cells[i]
+                                else:
+                                    result["quarterly_estimates"].append({"period": header, "rev_est": cells[i]})
+                            elif is_annual:
+                                match = next((e for e in result["annual_estimates"] if e.get("period") == header), None)
+                                if match:
+                                    match["rev_est"] = cells[i]
+                                else:
+                                    result["annual_estimates"].append({"period": header, "rev_est": cells[i]})
+
+    except Exception as e:
+        result["error"] = str(e)
+
+    return result
+
+
+def scrape_stockanalysis_revisions(ticker: str) -> dict:
+    """
+    Scrapes analyst estimate revisions (upgrades/downgrades of EPS estimates)
+    from StockAnalysis.com. Returns revision trend signal.
+    """
+    result = {
+        "ticker": ticker.upper(),
+        "eps_revisions": [],   # list of {period, direction, count}
+        "revision_signal": None,  # "POSITIVE" / "NEGATIVE" / "MIXED" / "NEUTRAL"
+        "source": "StockAnalysis.com",
+        "error": None,
+    }
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.5",
+    }
+
+    try:
+        # Try to get revision data from the analyst page
+        url = f"https://stockanalysis.com/stocks/{ticker.lower()}/forecast/analyst-estimates/"
+        resp = requests.get(url, headers=headers, timeout=15)
+        if resp.status_code != 200:
+            result["error"] = f"HTTP {resp.status_code}"
+            return result
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        # Look for revision table or summary
+        tables = soup.find_all("table")
+        ups_total = 0
+        downs_total = 0
+
+        for table in tables:
+            rows = table.find_all("tr")
+            for row in rows:
+                cells = [td.get_text(strip=True) for td in row.find_all(["td", "th"])]
+                if len(cells) >= 2:
+                    label = cells[0].lower()
+                    if "up" in label or "raised" in label or "positive" in label:
+                        try:
+                            ups_total += int("".join(filter(str.isdigit, cells[1])) or "0")
+                        except Exception:
+                            ups_total += 1
+                    elif "down" in label or "cut" in label or "lowered" in label or "negative" in label:
+                        try:
+                            downs_total += int("".join(filter(str.isdigit, cells[1])) or "0")
+                        except Exception:
+                            downs_total += 1
+
+        if ups_total > 0 or downs_total > 0:
+            result["eps_revisions"] = [
+                {"direction": "up", "count": ups_total},
+                {"direction": "down", "count": downs_total},
+            ]
+            if ups_total > downs_total * 1.5:
+                result["revision_signal"] = "POSITIVE"
+            elif downs_total > ups_total * 1.5:
+                result["revision_signal"] = "NEGATIVE"
+            elif ups_total > 0 and downs_total > 0:
+                result["revision_signal"] = "MIXED"
+            else:
+                result["revision_signal"] = "NEUTRAL"
+
+    except Exception as e:
+        result["error"] = str(e)
+
+    return result
+
+
+def _safe_float_local(v):
+    """Local helper to safely convert to float."""
+    try:
+        import math
+        f = float(v)
+        return None if math.isnan(f) else round(f, 4)
+    except (TypeError, ValueError):
+        return None
+
+
+def get_consensus_estimates(ticker: str, company_name: str = "") -> dict:
+    """
+    Combines yfinance earnings data with StockAnalysis.com scrape
+    for a complete consensus estimates picture.
+    """
+    result = {
+        "ticker": ticker.upper(),
+        "company_name": company_name,
+        "yf_earnings_trend": [],
+        "yf_eps_history": [],
+        "stockanalysis_annual": [],
+        "stockanalysis_quarterly": [],
+        "revision_signal": None,
+        "error": None,
+    }
+
+    # 1. yfinance earnings trend (has consensus EPS estimates)
+    try:
+        stock = yf.Ticker(ticker)
+
+        # earnings_trend: DataFrame with period, growth estimates, EPS estimates
+        trend = stock.earnings_trend
+        if trend is not None and not trend.empty:
+            for _, row in trend.iterrows():
+                entry = {}
+                for col in trend.columns:
+                    val = row.get(col)
+                    if val is not None:
+                        try:
+                            import math
+                            if isinstance(val, float) and math.isnan(val):
+                                continue
+                        except Exception:
+                            pass
+                        entry[col] = val
+                if entry:
+                    result["yf_earnings_trend"].append(entry)
+    except Exception:
+        pass
+
+    try:
+        stock = yf.Ticker(ticker)
+        # earnings_history: actual vs estimate EPS per quarter
+        hist = stock.earnings_history
+        if hist is not None and not hist.empty:
+            for _, row in hist.head(8).iterrows():
+                entry = {
+                    "quarter": str(row.get("quarter", row.name))[:10] if hasattr(row, "get") else str(row.name)[:10],
+                    "eps_estimate": _safe_float_local(row.get("epsEstimate")),
+                    "eps_actual": _safe_float_local(row.get("epsActual")),
+                    "eps_surprise_pct": _safe_float_local(row.get("epsDifference")),
+                }
+                if entry["eps_estimate"] is not None or entry["eps_actual"] is not None:
+                    result["yf_eps_history"].append(entry)
+    except Exception:
+        pass
+
+    # 2. StockAnalysis.com estimates
+    try:
+        sa_estimates = scrape_stockanalysis_estimates(ticker)
+        result["stockanalysis_annual"] = sa_estimates.get("annual_estimates", [])
+        result["stockanalysis_quarterly"] = sa_estimates.get("quarterly_estimates", [])
+    except Exception:
+        pass
+
+    # 3. StockAnalysis.com revisions
+    try:
+        sa_revisions = scrape_stockanalysis_revisions(ticker)
+        result["revision_signal"] = sa_revisions.get("revision_signal")
+        result["eps_revisions"] = sa_revisions.get("eps_revisions", [])
+    except Exception:
+        pass
+
+    return result
+
 
 
 # ─────────────────────────────────────────────

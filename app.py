@@ -4,10 +4,13 @@ Rode com: streamlit run app.py
 """
 
 import streamlit as st
+from streamlit.delta_generator import DeltaGenerator
 import pandas as pd
 import plotly.graph_objects as go
+import plotly.express as px
 from datetime import datetime, timedelta
 import os
+import re
 
 from data_fetcher import (
     fetch_all,
@@ -15,7 +18,8 @@ from data_fetcher import (
     get_price_history,
     get_daily_theme_digest,
     get_newsapi_healthcheck,
-    get_sell_side_research_stub,
+    get_sell_side_research,
+    get_consensus_estimates,
 )
 from ai_synthesizer import (
     summarize_news,
@@ -23,7 +27,17 @@ from ai_synthesizer import (
     sector_analysis,
     summarize_theme_news,
     generate_weekly_report,
+    valuation_sanity_check,
     _format_large_number,
+)
+from portfolio_analyzer import (
+    fetch_portfolio_price_history,
+    compute_returns_df,
+    compute_correlation_matrix,
+    compute_portfolio_risk_metrics,
+    compute_exposure,
+    get_sentiment_data,
+    get_options_sentiment,
 )
 import db
 
@@ -94,6 +108,111 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+DEFAULT_TABLE_SOURCE = "Mixed/Internal"
+
+# Global UI wrappers for provenance visibility:
+# - add metric hover tooltip with source provenance
+# - ensure every table has a Source column
+_orig_metric = st.metric
+_orig_dataframe = st.dataframe
+_orig_dg_metric = DeltaGenerator.metric
+_orig_dg_dataframe = DeltaGenerator.dataframe
+
+
+def _source_help_for_label(label: str) -> str:
+    l = (label or "").lower()
+    # 1) Explicit provider markers first (highest priority)
+    if "finviz" in l or l in {"rsi (14)", "perf week", "perf month", "perf ytd", "rel volume"}:
+        return "Source: Finviz scraping (quote snapshot page)."
+    if "stockanalysis" in l or "revision signal" in l:
+        return "Source: StockAnalysis.com scraping."
+    if "sec" in l or "filing" in l:
+        return "Source: SEC EDGAR API."
+
+    # 2) Options/sentiment blocks
+    if any(k in l for k in ["put/call", "calls volume", "puts volume", "options"]):
+        return "Source: Yahoo Finance options chain."
+    if any(k in l for k in ["short % float", "days to cover", "inst. owned", "insider owned"]):
+        return "Source: Yahoo Finance holder/short-interest fields."
+
+    # 3) News blocks
+    if "news" in l:
+        return "Source: configured direct sources (FT/Bloomberg RSS/scraping), then NewsAPI (if valid), then Yahoo fallback."
+
+    # 4) Risk/portfolio metrics are internal calculations on market data
+    if any(k in l for k in ["ann. volatility", "portfolio beta", "var", "cvar", "max drawdown", "sharpe", "trading days used", "total market value", "total cost basis", "unrealized p&l", "# positions"]):
+        return "Source: internal calculations over Yahoo Finance price history and portfolio inputs."
+
+    # 5) Analyst recommendation counts from yfinance summary
+    if l in {"strong buy", "buy", "hold", "sell", "strong sell"}:
+        return "Source: Yahoo Finance analyst recommendations summary."
+
+    # 6) Core market/fundamental metrics
+    if any(k in l for k in ["current price", "52w", "mkt cap", "p/e", "fwd p/e", "ev/ebitda", "analyst target px", "analyst target", "analyst opinions", "earnings growth", "revenue growth", "target low", "target mean", "target median", "target high"]):
+        return "Source: Yahoo Finance (yfinance)."
+
+    return "Source: mixed/internal. Check section context and table Source column for provider-level detail."
+
+
+def _ensure_help(label: str, kwargs: dict):
+    if "help" not in kwargs or not kwargs.get("help"):
+        kwargs["help"] = _source_help_for_label(label)
+
+
+def _metric_with_info(*args, **kwargs):
+    if "label" in kwargs and isinstance(kwargs["label"], str):
+        label = kwargs["label"]
+        _ensure_help(label, kwargs)
+        if " i" not in label:
+            kwargs["label"] = f"{label} i"
+    elif args and isinstance(args[0], str):
+        args = list(args)
+        label = args[0]
+        _ensure_help(label, kwargs)
+        # keep visual marker the user asked for
+        if " i" not in label:
+            args[0] = f"{label} i"
+        args = tuple(args)
+    return _orig_metric(*args, **kwargs)
+
+
+def _dg_metric_with_info(self, *args, **kwargs):
+    if "label" in kwargs and isinstance(kwargs["label"], str):
+        label = kwargs["label"]
+        _ensure_help(label, kwargs)
+        if " i" not in label:
+            kwargs["label"] = f"{label} i"
+    elif args and isinstance(args[0], str):
+        args = list(args)
+        label = args[0]
+        _ensure_help(label, kwargs)
+        if " i" not in label:
+            args[0] = f"{label} i"
+        args = tuple(args)
+    return _orig_dg_metric(self, *args, **kwargs)
+
+
+def _dataframe_with_source(data=None, *args, **kwargs):
+    if isinstance(data, pd.DataFrame) and "Source" not in data.columns:
+        df = data.copy()
+        df["Source"] = DEFAULT_TABLE_SOURCE
+        data = df
+    return _orig_dataframe(data, *args, **kwargs)
+
+
+def _dg_dataframe_with_source(self, data=None, *args, **kwargs):
+    if isinstance(data, pd.DataFrame) and "Source" not in data.columns:
+        df = data.copy()
+        df["Source"] = DEFAULT_TABLE_SOURCE
+        data = df
+    return _orig_dg_dataframe(self, data, *args, **kwargs)
+
+
+st.metric = _metric_with_info
+st.dataframe = _dataframe_with_source
+DeltaGenerator.metric = _dg_metric_with_info
+DeltaGenerator.dataframe = _dg_dataframe_with_source
+
 
 # 
 # SIDEBAR  WATCHLIST
@@ -162,6 +281,10 @@ with st.sidebar:
         if st.button("Overview (all tickers)", use_container_width=True):
             st.session_state["view"] = "overview"
             st.session_state.pop("selected_ticker", None)
+
+    if st.button("Portfolio & Risk", use_container_width=True):
+        st.session_state["view"] = "portfolio"
+        st.session_state.pop("selected_ticker", None)
 
     if st.button("Daily Themes (EOD)", use_container_width=True):
         st.session_state["view"] = "daily_themes"
@@ -651,25 +774,154 @@ elif selected_ticker:
         else:
             st.info("No previous snapshot yet. Reopen this ticker later to see 'What Changed Since Last Review'.")
 
-        st.markdown('<div class="section-header">Sell-side Research & Capital IQ</div>', unsafe_allow_html=True)
-        if st.button("Load Sell-side / Capital IQ Inputs", key=f"ss_{selected_ticker}"):
-            ss_data = get_sell_side_research_stub(selected_ticker, market.get("name", ""))
+        # ── VALUATION SANITY CHECK ──
+        st.markdown('<div class="section-header">Valuation Sanity Check</div>', unsafe_allow_html=True)
+        if st.button("Run Valuation Sanity Check", key=f"val_{selected_ticker}"):
+            watchlist_all = db.get_watchlist()
+            sector_peers = []
+            for w_item in watchlist_all:
+                if w_item["ticker"] == selected_ticker:
+                    continue
+                peer_data = get_market_data(w_item["ticker"])
+                if peer_data.get("status") == "ok" and peer_data.get("sector") == market.get("sector"):
+                    sector_peers.append(peer_data)
+            snap_hist = db.get_snapshot_history(selected_ticker, limit=6)
+            with st.spinner("Running valuation analysis..."):
+                val_check = valuation_sanity_check(
+                    selected_ticker, market["name"], market,
+                    watchlist_sector_peers=sector_peers,
+                    snapshot_history=snap_hist,
+                )
+            st.session_state[f"val_check_{selected_ticker}"] = val_check
+        val_result = st.session_state.get(f"val_check_{selected_ticker}")
+        if val_result:
+            if val_result.startswith("[Valuation Check Error]"):
+                st.error(val_result)
+            else:
+                st.markdown(f'<div class="summary-box">{val_result}</div>', unsafe_allow_html=True)
+
+        st.markdown('<div class="section-header">Sell-side Research</div>', unsafe_allow_html=True)
+        if st.button("Load Sell-side Research", key=f"ss_{selected_ticker}"):
+            with st.spinner("Fetching analyst data..."):
+                ss_data = get_sell_side_research(selected_ticker, market.get("name", ""))
             st.session_state[f"ss_data_{selected_ticker}"] = ss_data
 
         ss_data = st.session_state.get(f"ss_data_{selected_ticker}")
         if ss_data:
-            st.write("Possible bank sources:")
-            st.write(", ".join(ss_data.get("banks_possible", [])))
-            capiq = ss_data.get("capital_iq", {})
-            st.write(f"Capital IQ credentials configured: {capiq.get('credentials_configured', False)}")
-            st.write("Suggested Capital IQ fields:")
-            for fld in capiq.get("suggested_fields", []):
-                st.markdown(f"- {fld}")
-            st.caption(
-                "Integration path: map ticker -> CIQ ID, authenticate service user, then ingest consensus revisions + target prices + transcript guidance."
-            )
-        
-        #  NEWS 
+            # ── Price Targets ──
+            pt = ss_data.get("price_targets", {})
+            fv = ss_data.get("finviz", {})
+            if pt or fv.get("target_price"):
+                st.markdown("**Analyst Price Targets**")
+                tc1, tc2, tc3, tc4, tc5 = st.columns(5)
+                tc1.metric("Target Low", f"${pt.get('low', 'N/A')}" if pt.get("low") else "N/A")
+                tc2.metric("Target Mean", f"${pt.get('mean', 'N/A')}" if pt.get("mean") else "N/A")
+                tc3.metric("Target Median", f"${pt.get('median', 'N/A')}" if pt.get("median") else "N/A")
+                tc4.metric("Target High", f"${pt.get('high', 'N/A')}" if pt.get("high") else "N/A")
+                tc5.metric("Finviz Target", fv.get("target_price", "N/A"))
+
+            # ── Recommendations breakdown ──
+            rec = ss_data.get("recommendations_summary", {})
+            if rec:
+                st.markdown("**Analyst Consensus (latest period)**")
+                total_recs = sum(rec.values()) or 1
+                rc1, rc2, rc3, rc4, rc5 = st.columns(5)
+                rc1.metric("Strong Buy", rec.get("strong_buy", 0))
+                rc2.metric("Buy", rec.get("buy", 0))
+                rc3.metric("Hold", rec.get("hold", 0))
+                rc4.metric("Sell", rec.get("sell", 0))
+                rc5.metric("Strong Sell", rec.get("strong_sell", 0))
+
+                # Finviz recommendation score
+                recom_score = fv.get("recommendation_score")
+                if recom_score:
+                    score_labels = {"1": "Strong Buy", "2": "Buy", "3": "Hold", "4": "Sell", "5": "Strong Sell"}
+                    try:
+                        label = score_labels.get(str(int(float(recom_score))), "")
+                        st.caption(f"Finviz consensus score: {recom_score} ({label}) — scale 1=Strong Buy to 5=Strong Sell")
+                    except Exception:
+                        st.caption(f"Finviz consensus score: {recom_score}")
+
+            # ── Finviz technical/ownership quick stats ──
+            if any(fv.get(k) for k in ["rsi_14", "perf_week", "perf_month", "perf_ytd", "rel_volume"]):
+                st.markdown("**Finviz Quick Stats**")
+                fs1, fs2, fs3, fs4, fs5 = st.columns(5)
+                fs1.metric("RSI (14)", fv.get("rsi_14", "N/A"))
+                fs2.metric("Perf Week", fv.get("perf_week", "N/A"))
+                fs3.metric("Perf Month", fv.get("perf_month", "N/A"))
+                fs4.metric("Perf YTD", fv.get("perf_ytd", "N/A"))
+                fs5.metric("Rel Volume", fv.get("rel_volume", "N/A"))
+
+            # ── Recent upgrades / downgrades ──
+            actions = ss_data.get("recent_actions", [])
+            if actions:
+                st.markdown("**Recent Upgrades / Downgrades**")
+                df_actions = pd.DataFrame(actions)
+                st.dataframe(df_actions, use_container_width=True, hide_index=True)
+            else:
+                st.caption("No recent analyst actions found.")
+
+            # ── Finviz error/warning ──
+            if fv.get("error"):
+                st.caption(f"Finviz: {fv['error']} (rate-limited or blocked — try again later)")
+
+        # ── Consensus EPS / Revenue Estimates ──
+        st.markdown('<div class="section-header">Consensus Estimates (Capital IQ Alternative)</div>', unsafe_allow_html=True)
+        if st.button("Load Consensus Estimates", key=f"ce_{selected_ticker}"):
+            with st.spinner("Fetching consensus estimates from yfinance + StockAnalysis.com..."):
+                ce_data = get_consensus_estimates(selected_ticker, market.get("name", ""))
+            st.session_state[f"ce_data_{selected_ticker}"] = ce_data
+
+        ce_data = st.session_state.get(f"ce_data_{selected_ticker}")
+        if ce_data:
+            # Revision signal badge
+            rev_signal = ce_data.get("revision_signal")
+            if rev_signal:
+                signal_colors = {
+                    "POSITIVE": "#22c55e", "NEGATIVE": "#ef4444",
+                    "MIXED": "#f59e0b", "NEUTRAL": "#6b7280",
+                }
+                color = signal_colors.get(rev_signal, "#6b7280")
+                st.markdown(
+                    f'<span style="background:{color};color:#fff;padding:3px 10px;border-radius:12px;'
+                    f'font-size:0.85rem;font-weight:600;">Estimate Revisions: {rev_signal}</span>',
+                    unsafe_allow_html=True,
+                )
+                st.markdown("")
+
+            # EPS history (actuals vs estimates)
+            eps_hist = ce_data.get("yf_eps_history", [])
+            if eps_hist:
+                st.markdown("**EPS History — Actual vs Estimate (last 8 quarters)**")
+                df_eps = pd.DataFrame(eps_hist)
+                if "eps_surprise_pct" in df_eps.columns:
+                    df_eps["eps_surprise_pct"] = df_eps["eps_surprise_pct"].apply(
+                        lambda x: f"{x:+.2f}" if x is not None else "N/A"
+                    )
+                st.dataframe(df_eps, use_container_width=True, hide_index=True)
+
+            # StockAnalysis annual estimates
+            sa_annual = ce_data.get("stockanalysis_annual", [])
+            if sa_annual:
+                st.markdown("**Annual Estimates (StockAnalysis.com)**")
+                st.dataframe(pd.DataFrame(sa_annual), use_container_width=True, hide_index=True)
+
+            # StockAnalysis quarterly estimates
+            sa_qtr = ce_data.get("stockanalysis_quarterly", [])
+            if sa_qtr:
+                st.markdown("**Quarterly Estimates (StockAnalysis.com)**")
+                st.dataframe(pd.DataFrame(sa_qtr), use_container_width=True, hide_index=True)
+
+            # yfinance earnings trend
+            yf_trend = ce_data.get("yf_earnings_trend", [])
+            if yf_trend:
+                with st.expander("yfinance Earnings Trend (raw)"):
+                    st.dataframe(pd.DataFrame(yf_trend), use_container_width=True, hide_index=True)
+
+            if not eps_hist and not sa_annual and not sa_qtr:
+                st.info("No estimate data available. StockAnalysis.com may have blocked the request — try again in a few minutes.")
+
+        #  NEWS
         st.markdown('<div class="section-header">Recent News</div>', unsafe_allow_html=True)
         
         if news:
@@ -699,7 +951,426 @@ elif selected_ticker:
                 """, unsafe_allow_html=True)
 
 
-#  LANDING (no ticker selected) 
+# ════════════════════════════════════════════
+#  PORTFOLIO & RISK PAGE
+# ════════════════════════════════════════════
+elif view_mode == "portfolio" and not selected_ticker:
+    st.markdown("# Portfolio & Risk Analysis")
+
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        "Holdings & P&L",
+        "Risk & Correlation",
+        "Sector & Geography",
+        "Sentiment Signals",
+        "Valuation Check",
+    ])
+
+    portfolio = db.get_portfolio()
+
+    # ── TAB 1: HOLDINGS ──
+    with tab1:
+        st.markdown("### Add / Update Position")
+        with st.form("add_position_form", clear_on_submit=True):
+            pc1, pc2, pc3, pc4 = st.columns([2, 1, 1, 1])
+            with pc1:
+                pos_ticker = st.text_input("Ticker", placeholder="AAPL")
+            with pc2:
+                pos_shares = st.number_input("Shares", min_value=0.0001, value=100.0, step=1.0)
+            with pc3:
+                pos_cost = st.number_input("Avg Cost ($)", min_value=0.01, value=100.0, step=0.01)
+            with pc4:
+                pos_currency = st.selectbox("Currency", ["USD", "EUR", "GBP", "BRL", "JPY"])
+            pos_notes = st.text_input("Notes (optional)", placeholder="Long thesis, entry reason...")
+            add_pos = st.form_submit_button("Save Position", type="primary")
+            if add_pos and pos_ticker:
+                db.add_to_portfolio(pos_ticker.strip().upper(), pos_shares, pos_cost, pos_currency, pos_notes)
+                st.success(f"{pos_ticker.upper()} saved.")
+                st.rerun()
+
+        if not portfolio:
+            st.info("No positions yet. Add your first position above.")
+        else:
+            st.markdown("### Current Holdings")
+            # Enrich with live market data
+            rows = []
+            total_cost_basis = 0.0
+            total_market_value = 0.0
+            enriched_positions = []
+
+            prog = st.progress(0, text="Fetching live prices...")
+            for i, pos in enumerate(portfolio):
+                prog.progress((i + 1) / len(portfolio), text=f"Fetching {pos['ticker']}...")
+                mdata = get_market_data(pos["ticker"])
+                curr_price = mdata.get("current_price") or pos["avg_cost"]
+                cost_basis = pos["shares"] * pos["avg_cost"]
+                mkt_value = pos["shares"] * curr_price
+                unreal_pnl = mkt_value - cost_basis
+                pnl_pct = (unreal_pnl / cost_basis * 100) if cost_basis > 0 else 0
+
+                total_cost_basis += cost_basis
+                total_market_value += mkt_value
+
+                enriched = {
+                    **pos,
+                    "company_name": mdata.get("name", pos["ticker"]),
+                    "current_price": curr_price,
+                    "market_value": mkt_value,
+                    "cost_basis": cost_basis,
+                    "unrealized_pnl": unreal_pnl,
+                    "pnl_pct": pnl_pct,
+                    "sector": mdata.get("sector", "N/A"),
+                    "country": mdata.get("country", "N/A"),
+                    "price_change_pct": mdata.get("price_change_pct"),
+                }
+                enriched_positions.append(enriched)
+                rows.append({
+                    "Ticker": pos["ticker"],
+                    "Company": (mdata.get("name") or pos["ticker"])[:28],
+                    "Shares": pos["shares"],
+                    "Avg Cost": f"${pos['avg_cost']:.2f}",
+                    "Price": f"${curr_price:.2f}",
+                    "Today %": f"{mdata.get('price_change_pct', 0) or 0:+.2f}%",
+                    "Market Value": f"${mkt_value:,.0f}",
+                    "Cost Basis": f"${cost_basis:,.0f}",
+                    "P&L": f"${unreal_pnl:,.0f}",
+                    "P&L %": f"{pnl_pct:+.1f}%",
+                    "Weight %": "",  # filled below
+                    "Sector": mdata.get("sector", "N/A"),
+                })
+            prog.empty()
+
+            # Compute weights
+            for r, ep in zip(rows, enriched_positions):
+                w = (ep["market_value"] / total_market_value * 100) if total_market_value > 0 else 0
+                r["Weight %"] = f"{w:.1f}%"
+                ep["weight"] = w / 100
+
+            st.session_state["enriched_positions"] = enriched_positions
+
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+            # Summary row
+            total_pnl = total_market_value - total_cost_basis
+            total_pnl_pct = (total_pnl / total_cost_basis * 100) if total_cost_basis > 0 else 0
+            s1, s2, s3, s4 = st.columns(4)
+            s1.metric("Total Market Value", f"${total_market_value:,.0f}")
+            s2.metric("Total Cost Basis", f"${total_cost_basis:,.0f}")
+            s3.metric("Total Unrealized P&L", f"${total_pnl:,.0f}", delta=f"{total_pnl_pct:+.1f}%")
+            s4.metric("# Positions", len(portfolio))
+
+            # Remove position
+            st.markdown("---")
+            del_ticker = st.selectbox("Remove position", [""] + [p["ticker"] for p in portfolio])
+            if st.button("Remove Selected Position") and del_ticker:
+                db.remove_from_portfolio(del_ticker)
+                st.success(f"{del_ticker} removed.")
+                st.rerun()
+
+    # ── TAB 2: RISK & CORRELATION ──
+    with tab2:
+        if not portfolio:
+            st.info("Add positions in the Holdings tab first.")
+        else:
+            tickers = [p["ticker"] for p in portfolio]
+            st.markdown("### Correlation & Risk Metrics")
+            st.caption("Uses 1 year of daily price history. Benchmark: S&P 500 (^GSPC).")
+
+            if st.button("Run Risk Analysis", type="primary", key="run_risk"):
+                with st.spinner("Fetching price histories & computing metrics..."):
+                    price_hist = fetch_portfolio_price_history(tickers, period="1y")
+                    returns = compute_returns_df(price_hist)
+                    corr = compute_correlation_matrix(returns)
+
+                    # Weights from enriched positions if available
+                    enriched = st.session_state.get("enriched_positions", [])
+                    if enriched:
+                        weights_dict = {ep["ticker"]: ep.get("weight", 1 / len(enriched)) for ep in enriched}
+                    else:
+                        weights_dict = {t: 1 / len(tickers) for t in tickers}
+
+                    risk_metrics = compute_portfolio_risk_metrics(returns, weights_dict)
+
+                st.session_state["risk_metrics"] = risk_metrics
+                st.session_state["corr_matrix"] = corr
+                st.session_state["risk_computed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+            risk_metrics = st.session_state.get("risk_metrics")
+            corr = st.session_state.get("corr_matrix")
+            computed_at = st.session_state.get("risk_computed_at")
+
+            if computed_at:
+                st.caption(f"Last computed: {computed_at}")
+
+            if risk_metrics and not risk_metrics.get("error"):
+                st.markdown("#### Portfolio Risk Summary")
+                r1, r2, r3, r4, r5 = st.columns(5)
+                r1.metric("Ann. Volatility", f"{risk_metrics.get('portfolio_volatility_pct', 'N/A')}%")
+                r2.metric("Portfolio Beta", str(risk_metrics.get("portfolio_beta", "N/A")))
+                r3.metric("VaR (95%, 1d)", f"{risk_metrics.get('var_95_pct', 'N/A')}%")
+                r4.metric("CVaR (95%, 1d)", f"{risk_metrics.get('cvar_95_pct', 'N/A')}%")
+                r5.metric("Max Drawdown", f"{risk_metrics.get('max_drawdown_pct', 'N/A')}%")
+
+                r6, r7 = st.columns(2)
+                r6.metric("Sharpe Ratio", str(risk_metrics.get("sharpe_ratio", "N/A")))
+                r7.metric("Trading Days Used", str(risk_metrics.get("num_trading_days", "N/A")))
+
+                # Per-stock metrics table
+                ind_vols = risk_metrics.get("individual_vols_pct", {})
+                ind_betas = risk_metrics.get("individual_betas", {})
+                ind_sharpes = risk_metrics.get("individual_sharpes", {})
+                if ind_vols:
+                    st.markdown("#### Per-Stock Metrics")
+                    stock_rows = []
+                    for t in risk_metrics.get("tickers_used", []):
+                        stock_rows.append({
+                            "Ticker": t,
+                            "Ann. Volatility %": ind_vols.get(t, "N/A"),
+                            "Beta vs S&P500": ind_betas.get(t, "N/A"),
+                            "Sharpe Ratio": ind_sharpes.get(t, "N/A"),
+                        })
+                    st.dataframe(pd.DataFrame(stock_rows), use_container_width=True, hide_index=True)
+
+            elif risk_metrics and risk_metrics.get("error"):
+                st.warning(risk_metrics["error"])
+
+            # Correlation heatmap
+            if corr is not None and not corr.empty:
+                st.markdown("#### Correlation Matrix")
+                fig_corr = go.Figure(data=go.Heatmap(
+                    z=corr.values,
+                    x=corr.columns.tolist(),
+                    y=corr.index.tolist(),
+                    colorscale="RdBu",
+                    zmid=0,
+                    zmin=-1, zmax=1,
+                    text=[[f"{v:.2f}" for v in row] for row in corr.values],
+                    texttemplate="%{text}",
+                    showscale=True,
+                ))
+                fig_corr.update_layout(
+                    template="plotly_dark",
+                    paper_bgcolor="#0e1117",
+                    plot_bgcolor="#0e1117",
+                    margin=dict(l=0, r=0, t=30, b=0),
+                    height=max(300, len(corr.columns) * 60),
+                )
+                st.plotly_chart(fig_corr, use_container_width=True)
+                st.caption("Values close to 1 = highly correlated (concentrated bet). Values close to 0 = diversified.")
+
+    # ── TAB 3: SECTOR & GEOGRAPHY ──
+    with tab3:
+        enriched = st.session_state.get("enriched_positions")
+        if not enriched:
+            # Try to load fresh if not in session
+            if portfolio:
+                with st.spinner("Fetching market data for exposure charts..."):
+                    temp_enriched = []
+                    for pos in portfolio:
+                        mdata = get_market_data(pos["ticker"])
+                        curr_price = mdata.get("current_price") or pos["avg_cost"]
+                        temp_enriched.append({
+                            **pos,
+                            "market_value": pos["shares"] * curr_price,
+                            "sector": mdata.get("sector", "Unknown"),
+                            "country": mdata.get("country", "Unknown"),
+                        })
+                enriched = temp_enriched
+
+        if not enriched:
+            st.info("Add positions to see exposure breakdowns.")
+        else:
+            exposure = compute_exposure(enriched)
+            col_s, col_g = st.columns(2)
+
+            with col_s:
+                st.markdown("#### Sector Exposure")
+                sec_data = exposure.get("sector", {})
+                if sec_data:
+                    fig_sec = px.pie(
+                        names=list(sec_data.keys()),
+                        values=list(sec_data.values()),
+                        color_discrete_sequence=px.colors.qualitative.Set2,
+                    )
+                    fig_sec.update_traces(textposition="inside", textinfo="percent+label")
+                    fig_sec.update_layout(
+                        template="plotly_dark", paper_bgcolor="#0e1117",
+                        showlegend=True, margin=dict(l=0, r=0, t=10, b=0), height=350,
+                    )
+                    st.plotly_chart(fig_sec, use_container_width=True)
+                    sec_df = pd.DataFrame([{"Sector": k, "Weight %": v} for k, v in sec_data.items()])
+                    st.dataframe(sec_df, use_container_width=True, hide_index=True)
+
+            with col_g:
+                st.markdown("#### Geography Exposure")
+                geo_data = exposure.get("geography", {})
+                if geo_data:
+                    fig_geo = px.pie(
+                        names=list(geo_data.keys()),
+                        values=list(geo_data.values()),
+                        color_discrete_sequence=px.colors.qualitative.Pastel,
+                    )
+                    fig_geo.update_traces(textposition="inside", textinfo="percent+label")
+                    fig_geo.update_layout(
+                        template="plotly_dark", paper_bgcolor="#0e1117",
+                        showlegend=True, margin=dict(l=0, r=0, t=10, b=0), height=350,
+                    )
+                    st.plotly_chart(fig_geo, use_container_width=True)
+                    geo_df = pd.DataFrame([{"Country": k, "Weight %": v} for k, v in geo_data.items()])
+                    st.dataframe(geo_df, use_container_width=True, hide_index=True)
+
+    # ── TAB 4: SENTIMENT SIGNALS ──
+    with tab4:
+        if not portfolio:
+            st.info("Add positions to see sentiment signals.")
+        else:
+            if st.button("Fetch Sentiment Data", type="primary", key="fetch_sentiment"):
+                sentiment_all = {}
+                options_all = {}
+                prog2 = st.progress(0, text="Fetching sentiment...")
+                for i, pos in enumerate(portfolio):
+                    prog2.progress((i + 1) / len(portfolio), text=f"Fetching {pos['ticker']} sentiment...")
+                    sentiment_all[pos["ticker"]] = get_sentiment_data(pos["ticker"])
+                    options_all[pos["ticker"]] = get_options_sentiment(pos["ticker"])
+                prog2.empty()
+                st.session_state["sentiment_data"] = sentiment_all
+                st.session_state["options_data"] = options_all
+
+            sentiment_all = st.session_state.get("sentiment_data", {})
+            options_all = st.session_state.get("options_data", {})
+
+            if not sentiment_all:
+                st.caption("Click 'Fetch Sentiment Data' to load signals.")
+            else:
+                # Summary table
+                sent_rows = []
+                for pos in portfolio:
+                    t = pos["ticker"]
+                    s = sentiment_all.get(t, {})
+                    o = options_all.get(t, {})
+                    sent_rows.append({
+                        "Ticker": t,
+                        "Short % Float": f"{s.get('short_percent_float', 'N/A')}%" if s.get("short_percent_float") else "N/A",
+                        "Days to Cover": s.get("short_ratio", "N/A"),
+                        "Inst. Owned %": f"{s.get('held_pct_institutions', 'N/A')}%" if s.get("held_pct_institutions") else "N/A",
+                        "Insider Owned %": f"{s.get('held_pct_insiders', 'N/A')}%" if s.get("held_pct_insiders") else "N/A",
+                        "Put/Call (Vol)": o.get("put_call_ratio_volume", "N/A"),
+                        "Put/Call (OI)": o.get("put_call_ratio_open_interest", "N/A"),
+                    })
+                st.markdown("#### Sentiment Summary")
+                st.dataframe(pd.DataFrame(sent_rows), use_container_width=True, hide_index=True)
+                st.caption("Put/Call > 1.0 = more puts than calls (bearish positioning). Short % > 15% = high short interest.")
+
+                # Detailed view per ticker
+                detail_ticker = st.selectbox("Drill-down: select ticker", [p["ticker"] for p in portfolio], key="sent_detail")
+                if detail_ticker:
+                    s = sentiment_all.get(detail_ticker, {})
+                    o = options_all.get(detail_ticker, {})
+
+                    col_i, col_ins = st.columns(2)
+                    with col_i:
+                        st.markdown(f"**Top Institutional Holders — {detail_ticker}**")
+                        inst_holders = s.get("top_institutional_holders", [])
+                        if inst_holders:
+                            st.dataframe(pd.DataFrame(inst_holders), use_container_width=True, hide_index=True)
+                        else:
+                            st.info("No institutional holder data available.")
+
+                    with col_ins:
+                        st.markdown(f"**Recent Insider Transactions — {detail_ticker}**")
+                        insider_txns = s.get("recent_insider_transactions", [])
+                        if insider_txns:
+                            df_ins = pd.DataFrame(insider_txns)
+                            # Color buy/sell
+                            st.dataframe(df_ins, use_container_width=True, hide_index=True)
+                        else:
+                            st.info("No insider transaction data available.")
+
+                    if o:
+                        st.markdown(f"**Options Flow — {detail_ticker}** (expiry: {o.get('expiration_used', 'N/A')})")
+                        oc1, oc2, oc3, oc4 = st.columns(4)
+                        oc1.metric("Put/Call Vol", o.get("put_call_ratio_volume", "N/A"))
+                        oc2.metric("Put/Call OI", o.get("put_call_ratio_open_interest", "N/A"))
+                        oc3.metric("Calls Volume", f"{o.get('calls_volume', 0):,}")
+                        oc4.metric("Puts Volume", f"{o.get('puts_volume', 0):,}")
+
+    # ── TAB 5: VALUATION CHECK ──
+    with tab5:
+        if not portfolio:
+            st.info("Add positions to run valuation checks.")
+        else:
+            st.markdown("### Valuation Sanity Check — Portfolio")
+            st.caption("Compares each position's multiples vs sector peers in your watchlist and its own snapshot history.")
+
+            val_ticker = st.selectbox("Select ticker to analyse", [p["ticker"] for p in portfolio], key="val_port_ticker")
+            if st.button("Run Valuation Check", type="primary", key="run_val_port"):
+                mdata = get_market_data(val_ticker)
+                watchlist_all = db.get_watchlist()
+                sector_peers = []
+                for w_item in watchlist_all:
+                    if w_item["ticker"] == val_ticker:
+                        continue
+                    peer_data = get_market_data(w_item["ticker"])
+                    if peer_data.get("status") == "ok" and peer_data.get("sector") == mdata.get("sector"):
+                        sector_peers.append(peer_data)
+                snap_hist = db.get_snapshot_history(val_ticker, limit=6)
+                with st.spinner(f"Running valuation analysis for {val_ticker}..."):
+                    val_result = valuation_sanity_check(
+                        val_ticker, mdata.get("name", val_ticker), mdata,
+                        watchlist_sector_peers=sector_peers,
+                        snapshot_history=snap_hist,
+                    )
+                st.session_state[f"val_port_{val_ticker}"] = val_result
+
+            val_result = st.session_state.get(f"val_port_{val_ticker}")
+            if val_result:
+                if val_result.startswith("[Valuation Check Error]"):
+                    st.error(val_result)
+                else:
+                    # Show quick metrics alongside
+                    mdata = get_market_data(val_ticker)
+                    vm1, vm2, vm3, vm4 = st.columns(4)
+                    vm1.metric("P/E (TTM)", f"{mdata.get('pe_ratio', 'N/A'):.1f}" if mdata.get("pe_ratio") else "N/A")
+                    vm2.metric("Fwd P/E", f"{mdata.get('forward_pe', 'N/A'):.1f}" if mdata.get("forward_pe") else "N/A")
+                    vm3.metric("EV/EBITDA", f"{mdata.get('ev_ebitda', 'N/A'):.1f}" if mdata.get("ev_ebitda") else "N/A")
+                    vm4.metric("Analyst Target", f"${mdata.get('analyst_target_price', 0):.2f}" if mdata.get("analyst_target_price") else "N/A")
+                    st.markdown(f'<div class="summary-box">{val_result}</div>', unsafe_allow_html=True)
+
+            # Batch valuation table for all positions
+            st.markdown("---")
+            st.markdown("#### Quick Valuation Table — All Positions")
+            if st.button("Fetch Metrics for All Positions", key="all_val_metrics"):
+                val_rows = []
+                vprog = st.progress(0, text="Fetching valuation metrics...")
+                for i, pos in enumerate(portfolio):
+                    vprog.progress((i + 1) / len(portfolio), text=f"Fetching {pos['ticker']}...")
+                    md = get_market_data(pos["ticker"])
+                    curr = md.get("current_price") or 0
+                    tgt = md.get("analyst_target_price") or 0
+                    upside = f"{((tgt - curr) / curr * 100):.1f}%" if curr and tgt else "N/A"
+                    h52 = md.get("fifty_two_week_high") or 0
+                    pct_h = f"{((curr - h52) / h52 * 100):.1f}%" if h52 else "N/A"
+                    val_rows.append({
+                        "Ticker": pos["ticker"],
+                        "P/E": round(md.get("pe_ratio"), 1) if md.get("pe_ratio") else "N/A",
+                        "Fwd P/E": round(md.get("forward_pe"), 1) if md.get("forward_pe") else "N/A",
+                        "EV/EBITDA": round(md.get("ev_ebitda"), 1) if md.get("ev_ebitda") else "N/A",
+                        "P/B": round(md.get("price_to_book"), 1) if md.get("price_to_book") else "N/A",
+                        "Analyst Target": f"${tgt:.2f}" if tgt else "N/A",
+                        "Upside to Target": upside,
+                        "% from 52w High": pct_h,
+                        "Sector": md.get("sector", "N/A"),
+                    })
+                vprog.empty()
+                st.session_state["val_table"] = val_rows
+
+            val_table = st.session_state.get("val_table")
+            if val_table:
+                st.dataframe(pd.DataFrame(val_table), use_container_width=True, hide_index=True)
+
+
+# ════════════════════════════════════════════
+#  LANDING (no ticker selected)
+# ════════════════════════════════════════════
 else:
     st.markdown("# Stock Intelligence Dashboard")
     st.markdown("### AI-powered company monitoring for investment teams")

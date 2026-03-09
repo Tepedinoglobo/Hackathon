@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 client = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
-MODEL = "claude-sonnet-4-20250514"
+MODEL = "claude-sonnet-4-6"
 
 
 # ─────────────────────────────────────────────
@@ -180,6 +180,187 @@ Be specific to these companies. Reference them by name."""
         return response.content[0].text
     except Exception as e:
         return f"[Sector Analysis Error] {str(e)}"
+
+
+def summarize_theme_news(theme: str, news: list[dict], as_of_date: str | None = None) -> str:
+    """
+    Resume as notícias mais importantes do dia para um tema/setor.
+    """
+    if not news:
+        return f"No relevant daily news found for {theme}."
+
+    date_ref = as_of_date or datetime.now().strftime("%Y-%m-%d")
+    news_text = ""
+    for i, n in enumerate(news[:12], 1):
+        news_text += f"\n{i}. [{n.get('published_at', '')}] {n.get('title', '')}"
+        if n.get("description"):
+            news_text += f"\n   {n['description']}"
+        news_text += f"\n   Source: {n.get('source', 'Unknown')}\n"
+
+    prompt = f"""You are preparing an end-of-day thematic briefing for an investment team.
+
+Theme: {theme}
+Date: {date_ref}
+News items:
+{news_text}
+
+Write in English with:
+1) What mattered most today (2-4 bullets)
+2) Why it matters for investors
+3) What to watch tomorrow
+
+Keep it concise (120-220 words), avoid generic statements, and separate signal from noise."""
+
+    try:
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=600,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return response.content[0].text
+    except Exception as e:
+        return f"[Theme Summary Error] {str(e)}"
+
+
+def generate_weekly_report(
+    week_label: str,
+    companies_payload: list[dict],
+    theme_payload: dict[str, list[dict]],
+) -> str:
+    """
+    Gera um relatório semanal consolidado.
+    """
+    companies_text = ""
+    for c in companies_payload:
+        companies_text += (
+            f"\n- {c.get('ticker', '')} | {c.get('company_name', '')}"
+            f"\n  Price: {c.get('price', 'N/A')} | P/E: {c.get('pe_ratio', 'N/A')} | EV/EBITDA: {c.get('ev_ebitda', 'N/A')}"
+            f"\n  Weekly highlights: {c.get('highlights', 'N/A')[:400]}"
+        )
+
+    themes_text = ""
+    for theme, items in theme_payload.items():
+        themes_text += f"\nTheme: {theme}"
+        for n in items[:6]:
+            themes_text += f"\n- {n.get('title', '')} ({n.get('source', 'Unknown')})"
+
+    prompt = f"""You are writing a weekly portfolio intelligence report for buy-side analysts.
+
+Week: {week_label}
+
+Company inputs:
+{companies_text}
+
+Theme inputs:
+{themes_text}
+
+Write the report in English with sections:
+1) Weekly Executive Summary
+2) Company Highlights (by ticker)
+3) Theme/Sector Highlights
+4) Risks and Watchlist for next week
+5) Data quality caveats (if any)
+
+Keep it actionable and concise (400-700 words)."""
+    try:
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=1400,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return response.content[0].text
+    except Exception as e:
+        return f"[Weekly Report Error] {str(e)}"
+
+
+# ─────────────────────────────────────────────
+# 5. VALUATION SANITY CHECK
+# ─────────────────────────────────────────────
+
+def valuation_sanity_check(
+    ticker: str,
+    company_name: str,
+    market_data: dict,
+    watchlist_sector_peers: list[dict] | None = None,
+    snapshot_history: list[dict] | None = None,
+) -> str:
+    """
+    AI-powered valuation assessment: compares current multiples vs sector peers,
+    historical snapshots, 52w range, and analyst consensus.
+    """
+    current = market_data.get("current_price") or 0
+    high_52w = market_data.get("fifty_two_week_high") or 0
+    low_52w = market_data.get("fifty_two_week_low") or 0
+    target = market_data.get("analyst_target_price") or 0
+
+    pct_from_high = f"{((current - high_52w) / high_52w * 100):.1f}%" if high_52w else "N/A"
+    pct_from_low = f"{((current - low_52w) / low_52w * 100):.1f}%" if low_52w else "N/A"
+    upside_to_target = f"{((target - current) / current * 100):.1f}%" if current and target else "N/A"
+
+    # Sector peers context
+    peer_context = ""
+    if watchlist_sector_peers:
+        peer_context = "\nSector peers (from watchlist — same sector):\n"
+        for p in watchlist_sector_peers:
+            peer_context += (
+                f"  - {p.get('name', '')} ({p.get('ticker', '')}): "
+                f"P/E={p.get('pe_ratio', 'N/A')}, "
+                f"Fwd P/E={p.get('forward_pe', 'N/A')}, "
+                f"EV/EBITDA={p.get('ev_ebitda', 'N/A')}, "
+                f"P/B={p.get('price_to_book', 'N/A')}\n"
+            )
+
+    # Historical snapshots context
+    hist_context = ""
+    if snapshot_history and len(snapshot_history) >= 2:
+        hist_context = "\nHistorical P/E from prior snapshots (newest first):\n"
+        for snap in snapshot_history[:5]:
+            hist_context += f"  - {snap.get('snapshot_date', '')}: P/E={snap.get('pe_ratio', 'N/A')}, Price=${snap.get('price', 'N/A')}\n"
+
+    prompt = f"""You are a senior equity analyst performing a quick valuation sanity check.
+
+Company: {company_name} ({ticker})
+Sector: {market_data.get('sector', 'N/A')} | Industry: {market_data.get('industry', 'N/A')}
+
+Current Valuation Multiples:
+- Price: ${current}
+- P/E (TTM): {market_data.get('pe_ratio', 'N/A')}
+- Forward P/E: {market_data.get('forward_pe', 'N/A')}
+- EV/EBITDA: {market_data.get('ev_ebitda', 'N/A')}
+- Price/Book: {market_data.get('price_to_book', 'N/A')}
+- Dividend Yield: {market_data.get('dividend_yield', 'N/A')}
+
+Price Range & Consensus:
+- 52w High: ${high_52w} → {pct_from_high} from current
+- 52w Low: ${low_52w} → {pct_from_low} from current
+- Consensus Target: ${target} → {upside_to_target} upside/downside
+- # Analyst Opinions: {market_data.get('analyst_opinions_count', 'N/A')}
+- Earnings Growth (yoy): {market_data.get('earnings_growth', 'N/A')}
+- Revenue Growth (yoy): {market_data.get('revenue_growth', 'N/A')}
+{peer_context}{hist_context}
+Write a concise valuation sanity check (150–200 words) with these labeled sections:
+
+**Valuation Signal:** [CHEAP / FAIR VALUE / RICH / VERY RICH] — one-line rationale.
+
+**vs Peers:** How do current multiples compare to sector peers? Is any premium/discount justified?
+
+**vs Own History:** Has valuation expanded or compressed recently? What does that signal?
+
+**Analyst View:** What does the consensus target imply? Is conviction high or low?
+
+**Key Risk:** The single biggest valuation risk to flag (multiple compression, miss risk, etc.).
+
+Be direct. Reference specific numbers. Flag stretched or unusually cheap multiples explicitly."""
+
+    try:
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=550,
+            messages=[{"role": "user", "content": prompt}]
+        )
+        return response.content[0].text
+    except Exception as e:
+        return f"[Valuation Check Error] {str(e)}"
 
 
 # ─────────────────────────────────────────────

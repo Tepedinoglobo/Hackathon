@@ -66,6 +66,17 @@ def init_db():
             extra_json TEXT,
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
+
+        CREATE TABLE IF NOT EXISTS portfolio (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticker TEXT NOT NULL UNIQUE,
+            shares REAL NOT NULL,
+            avg_cost REAL NOT NULL,
+            currency TEXT DEFAULT 'USD',
+            notes TEXT,
+            added_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
     """)
     conn.commit()
     conn.close()
@@ -259,6 +270,39 @@ def get_app_credential(service: str) -> dict | None:
     ).fetchone()
     conn.close()
     return dict(row) if row else None
+
+
+# ─── PORTFOLIO ───
+
+def get_portfolio() -> list[dict]:
+    conn = get_conn()
+    rows = conn.execute("SELECT * FROM portfolio ORDER BY ticker").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def add_to_portfolio(ticker: str, shares: float, avg_cost: float, currency: str = "USD", notes: str = ""):
+    conn = get_conn()
+    conn.execute(
+        """INSERT INTO portfolio (ticker, shares, avg_cost, currency, notes, updated_at)
+           VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(ticker) DO UPDATE SET
+             shares=excluded.shares,
+             avg_cost=excluded.avg_cost,
+             currency=excluded.currency,
+             notes=excluded.notes,
+             updated_at=CURRENT_TIMESTAMP""",
+        (ticker.upper(), shares, avg_cost, currency, notes)
+    )
+    conn.commit()
+    conn.close()
+
+
+def remove_from_portfolio(ticker: str):
+    conn = get_conn()
+    conn.execute("DELETE FROM portfolio WHERE ticker = ?", (ticker.upper(),))
+    conn.commit()
+    conn.close()
 
 
 def _normalize_domain(domain: str) -> str:
